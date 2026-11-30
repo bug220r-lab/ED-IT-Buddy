@@ -121,3 +121,121 @@ test('an accepted delivery receipt progresses even after MSI disconnects',async(
 test('failed uncertain and conflicting delivery receipts remain reviewable and are never resubmitted',async()=>{
  for(const status of ['FAILED','UNCERTAIN','CONFLICT']){const f=deliveryFixture();try{const t=await f.task();f.receipts.set(t.request_id,{request_id:t.request_id,project_id:t.project_id,status,error:'Retained transaction requires review'});await f.app.sync();assert.equal(t.delivery_status,'needs_review');assert.equal(f.submissions,0);f.receipts.delete(t.request_id);await f.app.sync();assert.equal(t.delivery_status,'needs_review');assert.equal(f.submissions,0);}finally{f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}}
 });
+
+function deferred(){
+ let resolve;
+ const promise=new Promise(done=>{resolve=done;});
+ return {promise,resolve};
+}
+
+test('cancel during extract submission reconciles the late acknowledgement on an older worker',async()=>{
+ const f=deliveryFixture(),entered=deferred(),allowAck=deferred();
+ try{
+  const t=await f.app.queue('extract',{asset_id:'asset-one',start_seconds:0,end_seconds:5},'project-1');
+  let submits=0,cancels=0;
+  f.app.remote.request=async(method,params)=>{
+   if(method==='submit_job'){submits++;entered.resolve();await allowAck.promise;return {job_id:'worker-one',status:'queued'};}
+   if(method==='list_jobs')return {jobs:[]};
+   assert.equal(method,'cancel_job');assert.deepEqual(params,{job_id:'worker-one'});cancels++;
+   return {job_id:'worker-one',status:'cancelled'};
+  };
+  const sync=f.app.sync();await entered.promise;
+  await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});
+  assert.equal(JSON.parse(fs.readFileSync(f.app.store.file)).tasks[0].cancel_pending,true);
+  allowAck.resolve();await sync;await f.app.sync();
+  assert.equal(t.status,'cancelled');assert.equal(t.cancel_pending,false);
+  assert.equal(submits,1);assert.equal(cancels,1);assert.equal(f.submissions,0);
+ }finally{allowAck.resolve();f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+test('lost submit and cancel acknowledgements recover by request identity after restart without resubmission',async()=>{
+ const f=deliveryFixture();let again;
+ try{
+  f.app.capabilities={cancel_by_request:true};
+  const t=await f.task();let submits=0,cancels=0;
+  f.app.remote.request=async(method,params)=>{
+   if(method==='submit_job'){submits++;throw Error('lost submit reply');}
+   assert.equal(method,'cancel_job');assert.deepEqual(params,{request_id:t.request_id});
+   if(++cancels===1)throw Error('lost cancel reply');
+   return {job_id:'worker-one',request_id:t.request_id,status:'cancelled'};
+  };
+  await f.app.sync();await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});
+  assert.equal(t.cancel_pending,true);f.app.close();
+  again=new Assistant({root:f.root,config:{},remote:f.app.remote,interlinked:f.app.interlinked,chatFactory:()=>({close(){}})});
+  again.capabilities={cancel_by_request:true};await again.sync();await again.sync();
+  const restored=again.find(t.task_id);
+  assert.equal(restored.status,'cancelled');assert.equal(restored.remote_job_id,'worker-one');assert.equal(restored.cancel_pending,false);
+  assert.equal(submits,1);assert.equal(cancels,2);assert.equal(f.submissions,0);
+ }finally{again?.close();f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+for(const delayed of ['get_job','get_results','copyArtifact']){
+ test('cancellation while awaiting '+delayed+' prevents delivery even when the worker already finished',async()=>{
+  const f=deliveryFixture(),entered=deferred(),release=deferred();
+  try{
+   const t=await f.task(),original=f.app.remote.request,copy=f.app.remote.copyArtifact;
+   f.app.remote.request=async(method,params)=>{
+    if(method==='cancel_job')return {job_id:t.remote_job_id,status:'completed'};
+    if(method===delayed){entered.resolve();await release.promise;}
+    return original(method,params);
+   };
+   f.app.remote.copyArtifact=async(...args)=>{if(delayed==='copyArtifact'){entered.resolve();await release.promise;}return copy(...args);};
+   const sync=f.app.sync();await entered.promise;
+   await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});
+   release.resolve();await sync;await f.app.sync();
+   assert.equal(t.status,'completed');assert.equal(t.cancel_requested,true);assert.equal(t.cancel_pending,false);
+   assert.match(t.message,/already completed/);assert.equal(f.submissions,0);
+   await assert.rejects(f.app.handle('ingest',{task_id:t.task_id}),/blocked/);
+  }finally{release.resolve();f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+ });
+}
+
+test('cancelling after ingest dispatch still observes the accepted delivery receipt',async()=>{
+ const f=deliveryFixture(),entered=deferred(),release=deferred();
+ try{
+  const t=await f.task(),ingest=f.app.interlinked.ingest,original=f.app.remote.request;
+  f.app.remote.request=(method,params)=>method==='cancel_job'?{job_id:t.remote_job_id,status:'completed'}:original(method,params);
+  f.setReceiptStatus('QUEUED');
+  f.app.interlinked.ingest=async(request)=>{const result=await ingest(request);entered.resolve();await release.promise;return result;};
+  const sync=f.app.sync();await entered.promise;
+  await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});
+  release.resolve();await sync;
+  f.receipts.set(t.request_id,{request_id:t.request_id,project_id:t.project_id,status:'COMPLETED',files:[]});
+  await f.app.sync();assert.equal(t.delivery_status,'COMPLETED');assert.equal(f.submissions,1);
+ }finally{release.resolve();f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+test('a late pause reply cannot overwrite a confirmed cancellation or report that the task is paused',async()=>{
+ const f=fixture(),entered=deferred(),release=deferred();
+ try{
+  const t=await f.app.queue('extract',{asset_id:'asset-one',start_seconds:0,end_seconds:5},'project-1');
+  f.app.store.update(t,{status:'running',remote_job_id:'worker-one'});
+  f.app.remote.request=async(method,params)=>{
+   assert.deepEqual(params,{job_id:'worker-one'});
+   if(method==='pause_job'){entered.resolve();await release.promise;return {job:{job_id:'worker-one',status:'paused'}};}
+   assert.equal(method,'cancel_job');return {job:{job_id:'worker-one',status:'cancelled'}};
+  };
+  const pause=f.app.handle('task_action',{task_id:t.task_id,action:'pause'});await entered.promise;
+  await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});release.resolve();
+  assert.equal((await pause).status,'cancelled');assert.equal(t.status,'cancelled');
+  await assert.rejects(f.app.handle('task_action',{task_id:t.task_id,action:'resume'}),/cancelled/);
+ }finally{release.resolve();f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+});
+
+test('legacy ambiguous submissions reconcile while definitely unsent tasks cancel locally',async()=>{
+ const f=fixture();
+ try{
+  const t=await f.app.queue('extract',{asset_id:'asset-one',start_seconds:0,end_seconds:5},'project-1');
+  const unsent=await f.app.queue('search',{query:'crowd'},'project-1');
+  await f.app.handle('task_action',{task_id:unsent.task_id,action:'cancel'});
+  assert.equal(unsent.cancel_pending,false);assert.equal(f.calls.length,0);
+  delete t.submission_pending;f.app.store.save();
+  f.app.capabilities={cancel_by_request:true};
+  f.app.remote.request=async(method,params)=>{
+   assert.equal(method,'cancel_job');assert.deepEqual(params,{request_id:t.request_id});
+   return {job_id:null,request_id:t.request_id,status:'cancelled'};
+  };
+  await f.app.handle('task_action',{task_id:t.task_id,action:'cancel'});
+  assert.equal(t.status,'cancelled');assert.equal(t.cancel_pending,false);assert.match(t.message,/confirmed on MSI/);
+ }finally{f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+});

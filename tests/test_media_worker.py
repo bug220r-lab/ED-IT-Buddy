@@ -143,6 +143,43 @@ class MediaWorkerTests(unittest.TestCase):
         self.assertEqual("paused", self.engine.get_job({"job_id": job["job_id"]})["status"])
         self.assertEqual(1, len(self.engine.list_jobs({})["jobs"]))
 
+    def test_cancel_by_request_survives_restart_and_prevents_a_late_submission_from_running(self):
+        request = {"request_id": "late-extract", "kind": "extract", "project_id": "band",
+                   "params": {"asset_id": "asset-one", "start_seconds": 0, "end_seconds": 5}}
+        receipt = self.engine.handle("cancel_job", {"request_id": request["request_id"]})
+        self.assertEqual({"request_id": "late-extract", "job_id": None, "status": "cancelled"}, receipt)
+        reopened = Engine(self.engine.state, self.config, runner=self.tools, encoder=self.encoder)
+        self.assertEqual(receipt, reopened.handle("cancel_job", {"request_id": "late-extract"}))
+        job = reopened.submit(request)
+        self.assertEqual("cancelled", job["status"])
+        self.assertEqual(job["job_id"], reopened.submit(request)["job_id"])
+        self.assertEqual(job["job_id"], reopened.handle("cancel_job", {"request_id": "late-extract"})["job_id"])
+        self.assertFalse(reopened.run_next())
+
+    def test_running_cancel_wins_over_late_control_and_result_commit(self):
+        from media_worker import jobs
+        from unittest.mock import patch
+        job = self.submit("extract", {"asset_id": "asset-one", "start_seconds": 0, "end_seconds": 5})
+        def finish_after_cancel(engine, running):
+            receipt = engine.handle("cancel_job", {"request_id": running["request_id"]})
+            self.assertEqual(running["job_id"], receipt["job_id"])
+            for action in ("pause", "resume"):
+                self.assertEqual("cancel", engine.control({"job_id": running["job_id"]}, action)["control"])
+            return {"assets": []}
+        with patch.object(jobs, "execute", finish_after_cancel):
+            self.assertTrue(self.engine.run_next())
+        result = self.engine.get_results({"job_id": job["job_id"]})
+        self.assertEqual("cancelled", result["job"]["status"])
+        self.assertIsNone(result["manifest"])
+
+    def test_existing_paused_row_with_cancel_intent_cannot_be_revived(self):
+        job = self.submit("search", {"query": "crowd"})
+        with self.engine.connect() as c:
+            c.execute("UPDATE jobs SET status='paused',control='cancel' WHERE job_id=?", (job["job_id"],))
+        result = self.engine.control({"job_id": job["job_id"]}, "resume")
+        self.assertEqual("cancelled", result["status"])
+        self.assertFalse(self.engine.run_next())
+
     def test_variable_source_timestamps_and_interactive_priority(self):
         self.source()
         indexing = self.submit("index", {"root_ids": [self.source_root]})

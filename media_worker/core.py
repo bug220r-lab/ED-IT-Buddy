@@ -161,6 +161,7 @@ class Engine:
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS roots(root_id TEXT PRIMARY KEY,path TEXT UNIQUE NOT NULL,label TEXT NOT NULL,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS jobs(job_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,fingerprint TEXT NOT NULL,kind TEXT NOT NULL,project_id TEXT NOT NULL,params TEXT NOT NULL,status TEXT NOT NULL,control TEXT NOT NULL DEFAULT '',created REAL NOT NULL,updated REAL NOT NULL,progress TEXT NOT NULL DEFAULT '{}',result TEXT,error TEXT);
+            CREATE TABLE IF NOT EXISTS cancelled_requests(request_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS assets(asset_id TEXT PRIMARY KEY,sha256 TEXT UNIQUE NOT NULL,bytes INTEGER NOT NULL,metadata TEXT NOT NULL DEFAULT '{}');
             CREATE TABLE IF NOT EXISTS aliases(root_id TEXT NOT NULL,path TEXT NOT NULL,asset_id TEXT NOT NULL,bytes INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,PRIMARY KEY(root_id,path));
             CREATE INDEX IF NOT EXISTS aliases_asset ON aliases(asset_id);
@@ -207,6 +208,7 @@ class Engine:
         fresh = bool(heartbeat and time.time() - heartbeat.get("observed_at", 0) < 20)
         return {"format": "buddy-media-capabilities-v1", "host": socket.gethostname(), "version": __version__,
                 "inbox_protocol": 1, "archive_configured": bool(self.config.get("archive_root")), "worker_online": fresh, "heartbeat": heartbeat,
+                "cancel_by_request": True,
                 "tools": {k: bool(p and Path(p).is_file()) for k, p in tools.items()},
                 "model_configured": bool(model_path and Path(model_path).is_dir()),
                 "model_revision": self.config.get("model_revision"),
@@ -324,7 +326,10 @@ class Engine:
                 return self._job(existing)
             job_id = uuid.uuid4().hex
             now = time.time()
-            c.execute("INSERT INTO jobs(job_id,request_id,fingerprint,kind,project_id,params,status,created,updated) VALUES(?,?,?,?,?,?,'queued',?,?)", (job_id, request_id, fingerprint, kind, project_id, canonical(args), now, now))
+            cancelled = c.execute("DELETE FROM cancelled_requests WHERE request_id=?", (request_id,)).rowcount
+            c.execute("INSERT INTO jobs(job_id,request_id,fingerprint,kind,project_id,params,status,control,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (job_id, request_id, fingerprint, kind, project_id, canonical(args),
+                       "cancelled" if cancelled else "queued", "cancel" if cancelled else "", now, now))
         return self.get_job({"job_id": job_id})
 
     def validate_params(self, kind, args):
@@ -415,30 +420,51 @@ class Engine:
             return {"jobs": [self._job(r) for r in rows]}
 
     def control(self, params, action):
-        job = self.get_job(params)
-        status, control = job["status"], job["control"]
-        if action == "resume" and status in ("paused", "failed", "needs_review"):
-            if job["kind"] == "index" and status in ("failed", "needs_review"):
-                plan = self.job_dir(job["job_id"]) / "index-plan.json"
-                if plan.exists():
-                    ordinary(plan, directory=False)
-                    if plan.stat().st_nlink > 1:
-                        raise BuddyError("unsafe_path", "Index checkpoint must not be hardlinked.")
-                    plan.unlink()  # Retain committed content indexes; re-enumerate failed sources.
-            status, control = "queued", ""
-        elif action == "pause" and status == "queued":
-            status, control = "paused", "pause"
-        elif action == "pause" and status == "running":
-            control = "pause"
-        elif action == "cancel" and status not in TERMINAL:
-            control = "cancel"
-            if status != "running":
-                status = "cancelled"
         with self.connect() as c:
-            c.execute("UPDATE jobs SET status=?,control=?,updated=? WHERE job_id=?", (status, control, time.time(), job["job_id"]))
-            if action == "resume" and status == "queued":
+            c.execute("BEGIN IMMEDIATE")
+            if action == "cancel" and set(params) == {"request_id"}:
+                request_id = identifier(params["request_id"], "request ID")
+                row = c.execute("SELECT * FROM jobs WHERE request_id=?", (request_id,)).fetchone()
+                if row is None:
+                    # A cancel from a replacement connection can precede the original submission.
+                    c.execute("INSERT OR IGNORE INTO cancelled_requests VALUES(?)", (request_id,))
+                    return {"request_id": request_id, "job_id": None, "status": "cancelled"}
+            else:
+                job_id = identifier(params.get("job_id"), "job")
+                row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if row is None:
+                    raise BuddyError("unknown_job", "No job has this identity.")
+            job = self._job(row)
+            status, control = job["status"], job["control"]
+            if status == "cancelled":
+                return job
+            if control == "cancel":
+                # Repair a pre-upgrade pause/yield that raced with cancellation.
+                if status not in ("queued", "paused"):
+                    return job
+                status = "cancelled"
+            elif action == "resume" and status in ("paused", "failed", "needs_review"):
+                if job["kind"] == "index" and status in ("failed", "needs_review"):
+                    plan = self.job_dir(job["job_id"]) / "index-plan.json"
+                    if plan.exists():
+                        ordinary(plan, directory=False)
+                        if plan.stat().st_nlink > 1:
+                            raise BuddyError("unsafe_path", "Index checkpoint must not be hardlinked.")
+                        plan.unlink()  # Retain committed content indexes; re-enumerate failed sources.
+                status, control = "queued", ""
                 c.execute("UPDATE jobs SET result=NULL,error=NULL WHERE job_id=?", (job["job_id"],))
-        return self.get_job(params)
+            elif action == "pause" and status == "queued":
+                status, control = "paused", "pause"
+            elif action == "pause" and status == "running":
+                control = "pause"
+            elif action == "cancel" and status not in TERMINAL:
+                control = "cancel"
+                if status != "running":
+                    status = "cancelled"
+            else:
+                return job
+            c.execute("UPDATE jobs SET status=?,control=?,updated=? WHERE job_id=?", (status, control, time.time(), job["job_id"]))
+        return self.get_job({"job_id": job["job_id"]})
 
     def check_control(self, job_id):
         job = self.get_job({"job_id": job_id})
@@ -485,7 +511,10 @@ class Engine:
                 raise BuddyError("output_changed", "Generated media changed before the job committed.")
             generated.append((asset["asset_id"], str(candidate), job["job_id"], size, modified, sha, asset["kind"]))
         with self.connect() as c:
-            c.execute("UPDATE jobs SET status=?,control='',result=?,error=NULL,updated=? WHERE job_id=?", (status, canonical(stored), time.time(), job["job_id"]))
+            saved = c.execute("UPDATE jobs SET status=?,control='',result=?,error=NULL,updated=? WHERE job_id=? AND control!='cancel'",
+                              (status, canonical(stored), time.time(), job["job_id"]))
+            if not saved.rowcount:
+                raise JobCancelled()
             c.executemany("INSERT OR REPLACE INTO generated_assets VALUES(?,?,?,?,?,?,?)", generated)
 
     def get_results(self, params):
@@ -572,16 +601,16 @@ class Engine:
             result = execute(self, job)
             if result is None:
                 with self.connect() as c:
-                    c.execute("UPDATE jobs SET status='queued',updated=? WHERE job_id=?", (time.time(), job["job_id"]))
+                    c.execute("UPDATE jobs SET status=CASE control WHEN 'cancel' THEN 'cancelled' WHEN 'pause' THEN 'paused' ELSE 'queued' END,updated=? WHERE job_id=?", (time.time(), job["job_id"]))
             else:
                 self.complete(job, result)
         except (JobPaused, JobCancelled) as error:
             with self.connect() as c:
-                c.execute("UPDATE jobs SET status=?,updated=? WHERE job_id=?", ("paused" if isinstance(error, JobPaused) else "cancelled", time.time(), job["job_id"]))
+                c.execute("UPDATE jobs SET status=CASE WHEN control='cancel' THEN 'cancelled' ELSE ? END,updated=? WHERE job_id=?", ("paused" if isinstance(error, JobPaused) else "cancelled", time.time(), job["job_id"]))
         except Exception as error:
             payload = {"code": getattr(error, "code", "worker_failed"), "message": str(error)[:3000]}
             with self.connect() as c:
-                c.execute("UPDATE jobs SET status='failed',error=?,updated=? WHERE job_id=?", (canonical(payload), time.time(), job["job_id"]))
+                c.execute("UPDATE jobs SET status=CASE WHEN control='cancel' THEN 'cancelled' ELSE 'failed' END,error=?,updated=? WHERE job_id=?", (canonical(payload), time.time(), job["job_id"]))
         return True
 
     def recover(self):
