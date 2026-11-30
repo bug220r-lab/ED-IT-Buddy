@@ -261,6 +261,10 @@ def clip(engine, job):
             raise BuddyError("source_changed", "Source content changed since indexing.")
     metadata = probe(engine, job, source)
     start, end = float(params["start_seconds"]), float(params["end_seconds"])
+    if job["kind"] == "preview" and params.get("clamp_to_eof"):
+        end = min(end, metadata["duration_seconds"])
+        if end <= start:
+            raise BuddyError("invalid_range", "No playable footage in the preview range.")
     if end > metadata["duration_seconds"] + .1:
         raise BuddyError("invalid_range", "Clip ends after the source recording.")
     output = engine.job_dir(job["job_id"]) / ("preview.mp4" if job["kind"] == "preview" else "clip.mp4")

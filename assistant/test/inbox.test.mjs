@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {Assistant} from '../client.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -47,3 +48,41 @@ test('broker resumes a multi-chunk interruption against the real archive engine,
 });
 
 test('retry indexing resumes a failed finalize receipt under its existing identity',async()=>{const f=fixture();try{const calls=[];f.inbox.receipt=()=>({request_id:'a'.repeat(32)});f.app.remote={async request(method,p){calls.push({method,p});if(method==='finalize_upload')return {job_id:'existing-finalize',status:'failed'};if(method==='resume_job')return {job_id:p.job_id,status:'queued'};throw Error('Unexpected '+method);}};f.inbox.waitJob=async job=>{assert.equal(job.job_id,'existing-finalize');assert.equal(job.status,'queued');};f.inbox.refresh=async()=>{};await f.inbox.retry('receipt');assert.deepEqual(calls.map(c=>c.method),['finalize_upload','resume_job']);assert.equal(calls[1].p.job_id,'existing-finalize');}finally{f.close();}});
+
+test('a growing inbox file carries all requested projects to the replacement revision',async()=>{
+ const f=fixture();
+ try{
+  const file=path.join(f.root,'growing.mp4');fs.writeFileSync(file,'draft');
+  const old=f.inbox.queue(file,'project-1');
+  f.store.update(old,{pending_project_ids:['project-1','project-2']});
+  fs.appendFileSync(file,' final');
+  const alreadyDiscovered=f.inbox.queue(file,'project-3');
+  await f.inbox.tick();
+  assert.equal(old.status,'cancelled');
+  assert.deepEqual([...alreadyDiscovered.pending_project_ids].sort(),['project-1','project-2','project-3']);
+  assert.equal(f.store.data.tasks.length,2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.store.file)).tasks.at(-1).pending_project_ids,alreadyDiscovered.pending_project_ids);
+ }finally{f.close();}
+});
+test('resending a stored file to another project applies its destination once without reupload',async()=>{
+ const f=fixture();
+ try{
+  const file=path.join(f.root,'already-stored.mp4');fs.writeFileSync(file,'final');
+  const t=f.inbox.queue(file,'project-1'),id=t.request_id;
+  f.store.update(t,{project_ids:['project-1'],pending_project_ids:[],storage_status:'stored',status:'completed',archive_receipt:{asset_id:'asset-fixture'}});
+  f.app.connected=true;f.app.capabilities={inbox_protocol:1,archive_configured:true};f.app.knownProject=()=>{};
+  const assigned=[];f.app.remote={async request(method,p){assert.equal(method,'assign_inbox');assigned.push(p.project_id);}};
+  f.inbox.transfer=async()=>assert.fail('A stored import must not transfer again');
+  assert.equal(f.inbox.queue(file,'project-2').request_id,id);
+  f.inbox.queue(file,'project-2');
+  await f.inbox.tick();await f.inbox.tick();
+  assert.deepEqual(assigned,['project-2']);assert.deepEqual(t.project_ids,['project-1','project-2']);
+  assert.equal(f.store.data.tasks.length,1);
+ }finally{f.close();}
+});
+
+test('inbox preview requests at most ten seconds through the playable end',async()=>{
+ const app={inbox:{receipt(){return {asset_id:'fixture'};}},queueLibrary(kind,params){return {kind,params};}};
+ const job=await Assistant.prototype.handle.call(app,'inbox_preview',{request_id:'fixture'});
+ assert.deepEqual(job,{kind:'preview',params:{asset_id:'fixture',start_seconds:0,end_seconds:10,clamp_to_eof:true}});
+});
