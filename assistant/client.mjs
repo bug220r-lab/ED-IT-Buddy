@@ -13,7 +13,7 @@ import {Inbox} from './inbox.mjs';
 import {CodexChat} from './codex.mjs';
 
 const KINDS=new Set(['download','index','search','preview','extract','organize']);
-const TERMINAL=new Set(['completed','failed','cancelled','needs_review','uncertain']);
+const TERMINAL=new Set(['completed','failed','cancelled','needs_review']);
 function requireText(v,label,max=500){if(typeof v!=='string'||!v.trim()||v.length>max)throw Error('Invalid '+label);return v.trim();}
 function indexOutcome(task,status=task.status){
   const manifest=task.results?.manifest;
@@ -68,19 +68,30 @@ export class Assistant {
     try{
       for(const t of this.store.data.tasks){
         if(['local_import','inbox_delivery'].includes(t.kind))continue;
+        if(t.cancel_requested){
+          if(t.cancel_pending)await this.reconcileCancellation(t);
+          continue;
+        }
         if(t.status==='queued'&&!t.remote_job_id){
           try{
+            if(!t.submission_pending)this.store.update(t,{submission_pending:true});
             const job=await this.remote.request('submit_job',{request_id:t.request_id,kind:t.kind,project_id:t.project_id,params:t.params,...(t.scope==='library'?{scope:'library'}:{})});
             const identity=job.job_id||job.job?.job_id;if(!identity)throw Error('MSI omitted job identity.');
-            this.store.update(t,{remote_job_id:identity,status:job.status||job.job?.status||'queued',message:'Accepted by MSI'});
-          }catch(e){this.store.update(t,{message:e.message});this.status.msi=e.message;break;}
+            if(t.cancel_requested){
+              this.store.update(t,{remote_job_id:identity,submission_pending:false});
+              if(t.cancel_pending)await this.reconcileCancellation(t);
+              continue;
+            }
+            this.store.update(t,{remote_job_id:identity,submission_pending:false,status:job.status||job.job?.status||'queued',message:'Accepted by MSI'});
+          }catch(e){if(!t.cancel_requested)this.store.update(t,{message:e.message});this.status.msi=e.message;break;}
         }
         if(t.remote_job_id&&!['delivered','cancelled','failed'].includes(t.status)){
           try{const value=await this.remote.request('get_job',{job_id:t.remote_job_id});const j=value.job||value;const p=j.progress||{};
+            if(t.cancel_requested)continue;
             let progress=typeof p==='number'?p:0;if(p.total_items)progress=p.completed_items/p.total_items;if(p.total_files)progress=((p.indexed_files||0)+(p.source_duration_seconds?Math.min(1,(p.indexed_seconds||0)/p.source_duration_seconds):0))/p.total_files;
             const stage=typeof p==='object'?(p.stage||p.current_file||''):'';
             this.store.update(t,{status:j.status||t.status,progress:j.status==='completed'?1:Math.max(0,Math.min(1,progress)),message:indexOutcome(t,j.status||t.status)||j.message||j.error?.message||j.error||stage,remote:j});
-            if(['completed','needs_review'].includes(j.status)&&!t.results?.manifest){const result=await this.remote.request('get_results',{job_id:t.remote_job_id});if(result.manifest)this.store.update(t,{results:result,outputs:result.manifest.assets||[]});}
+            if(['completed','needs_review'].includes(j.status)&&!t.results?.manifest){const result=await this.remote.request('get_results',{job_id:t.remote_job_id});if(t.cancel_requested)continue;if(result.manifest)this.store.update(t,{results:result,outputs:result.manifest.assets||[]});}
             const outcome=indexOutcome(t);if(outcome&&t.message!==outcome)this.store.update(t,{message:outcome});
           }catch(e){this.status.msi=e.message;break;}
         }
@@ -88,13 +99,67 @@ export class Assistant {
       // File delivery has its own durable lifecycle. In particular, fetching a
       // manifest once must not prevent recovery after an offline/lost-ACK ingest.
       // Reconcile accepted deliveries even when MSI has subsequently disconnected.
-      for(const t of this.store.data.tasks)if(t.status==='completed'&&t.results?.manifest&&['download','extract','organize','inbox_delivery'].includes(t.kind))await this.reconcileDelivery(t);
+      for(const t of this.store.data.tasks){
+        const deliveryDue=t.cancel_requested?!!t.local_manifest:t.status==='completed';
+        if(deliveryDue&&t.results?.manifest&&['download','extract','organize','inbox_delivery'].includes(t.kind))await this.reconcileDelivery(t);
+      }
       try{await this.inbox.refresh();}catch(e){this.status.msi=e.message;}
       this.event({event:'state_changed'});
       this.publishReports();
     }finally{this.syncing=false;}
   }
   find(id){const t=this.store.data.tasks.find(t=>t.task_id===id);if(!t)throw Error('Unknown task.');return t;}
+  async reconcileCancellation(t){
+    try{
+      let jobId=t.remote_job_id;
+      if(!jobId&&!this.capabilities?.cancel_by_request){
+        // Older workers can only cancel by job ID. Never submit work to discover it.
+        const {jobs}=await this.remote.request('list_jobs',{limit:1000,...(t.project_id?{project_id:t.project_id}:{})});
+        const existing=jobs?.find(job=>job.request_id===t.request_id);
+        if(!existing)return t;
+        jobId=existing.job_id;
+        this.store.update(t,{remote_job_id:jobId,submission_pending:false});
+      }
+      const response=await this.remote.request('cancel_job',jobId?{job_id:jobId}:{request_id:t.request_id});
+      const job=response.job||response;
+      if(!t.cancel_pending)return t; // A concurrent response already confirmed a final outcome.
+      if(jobId?job.job_id!==jobId:job.request_id!==t.request_id)throw Error('MSI cancellation receipt has a different identity.');
+      if(!job.job_id&&job.status!=='cancelled')throw Error('MSI did not confirm cancellation by request ID.');
+      const terminal=TERMINAL.has(job.status);
+      const message=job.status==='cancelled'?'Cancellation confirmed on MSI.':
+        terminal?'MSI was already '+job.status+' when cancellation arrived. New delivery is blocked.':
+        'Cancellation requested. Waiting for MSI to stop the job.';
+      return this.store.update(t,{...(job.job_id?{remote_job_id:job.job_id}:{}),submission_pending:false,
+        status:job.status,cancel_pending:!terminal,message});
+    }catch(error){
+      this.status.msi=error.message;
+      if(t.cancel_pending)this.store.update(t,{message:'Cancellation is waiting for MSI confirmation: '+error.message});
+      return t;
+    }
+  }
+  async taskAction(p){
+    const t=this.find(p.task_id);
+    if(t.kind==='local_import'&&['pause','resume','cancel'].includes(p.action)){
+      return this.store.update(t,{status:p.action==='resume'?'queued':p.action==='pause'?'paused':'cancelled',next_attempt:0});
+    }
+    if(p.action==='mark_reviewed')return this.store.update(t,{reviewed_by_user_at:new Date().toISOString()});
+    if(!['pause','resume','cancel'].includes(p.action))throw Error('Unsupported task action.');
+    if(p.action==='cancel'){
+      if(!t.cancel_requested){
+        // Older task ledgers did not distinguish an unsent request from a lost submit acknowledgement.
+        const pending=t.kind!=='inbox_delivery'&&(!!t.remote_job_id||t.submission_pending!==false);
+        this.store.update(t,{cancel_requested:true,cancel_pending:pending,...(!t.remote_job_id?{status:'cancelled'}:{}),
+          message:pending?'Cancellation requested. Waiting for MSI confirmation.':'Cancelled before worker submission.'});
+      }
+      return t.cancel_pending?this.reconcileCancellation(t):t;
+    }
+    if(t.cancel_requested)throw Error('This task has been cancelled. Create a new task to run it again.');
+    if(!t.remote_job_id)throw Error('Task has not reached MSI.');
+    const r=await this.remote.request(p.action+'_job',{job_id:t.remote_job_id});
+    if(t.cancel_requested)return t;
+    this.store.update(t,{status:r.status||r.job?.status||t.status});
+    await this.sync();return t.cancel_requested?t:r;
+  }
   async results(t){
     if(!t.results?.manifest&&t.remote_job_id){const value=await this.remote.request('get_results',{job_id:t.remote_job_id});if(value.manifest){t.results=value;this.store.save();}}
     const r=t.results?.manifest||t.results||{};const items=r.results?.length?r.results:(r.assets||[]).filter(a=>['video','preview'].includes(a.kind));
@@ -106,6 +171,7 @@ export class Assistant {
     }return {results:list,manifest:r};
   }
   async ingest(t){
+    if(t.cancel_requested)throw Error('Delivery is blocked for this cancelled task.');
     if(!t.results)throw Error('No verified task output is available.');const manifest=t.results.manifest;const assets=manifest?.assets;if(!assets?.length)throw Error('This task has no deliverable files.');
     await this.prepareStaging();
     const dir=contained(this.root,path.join(this.root,'staging',t.request_id));fs.mkdirSync(dir,{recursive:true});ordinary(dir,{directory:true});const files=[];
@@ -123,6 +189,8 @@ export class Assistant {
       if(await fileHash(destination)!==a.sha256)throw Error('Staged delivery file changed.');
       files.push({path:name,bytes:fs.statSync(destination).size,sha256:a.sha256});
     }
+    // Staging may have yielded while the user cancelled the job.
+    if(t.cancel_requested)throw Error('Delivery is blocked for this cancelled task.');
     const mpath=path.join(dir,'manifest.json');atomicJson(mpath,{format:'buddy-asset-manifest-v1',request_id:t.request_id,project_id:t.project_id,files});
     this.store.update(t,{delivery_status:'submitting',local_manifest:mpath});
     const receipt=await this.interlinked.ingest({request_id:t.request_id,project_id:t.project_id,manifest_path:mpath});
@@ -136,12 +204,13 @@ export class Assistant {
       if(receipt.project_id&&receipt.project_id!==t.project_id)throw Error('Delivery receipt belongs to another project.');
       this.status.interlinked='Connected';
       if(receipt.status==='NOT_FOUND'){
+        if(t.cancel_requested)return;
         // A known failed/uncertain/accepted transaction cannot silently become a
         // fresh one when its receipt disappears. Preserve it for reconciliation.
         if(prior&&prior.status!=='NOT_FOUND'||['FAILED','UNCERTAIN','CONFLICT','COPYING','QUEUED'].includes(t.delivery_status)){
           this.store.update(t,{delivery_status:'needs_review',message:'Prepared on MSI; the previously observed delivery receipt is unavailable. Review it before retrying.'});return;
         }
-        try{await this.ingest(t);}catch(e){this.store.update(t,{delivery_status:'needs_review',message:'Prepared on MSI; delivery needs attention: '+e.message});}
+        try{await this.ingest(t);}catch(e){if(!t.cancel_requested)this.store.update(t,{delivery_status:'needs_review',message:'Prepared on MSI; delivery needs attention: '+e.message});}
         return;
       }
       if(!['QUEUED','COPYING','COMPLETED','FAILED','UNCERTAIN'].includes(receipt.status)){
@@ -215,7 +284,7 @@ export class Assistant {
       case 'submit':return this.queue(p.kind,p.params);
       case 'search':return this.queue('search',{query:p.query,...(p.source_ids?.length?{root_ids:p.source_ids}:{})});
       case 'tasks':return {...this.snapshot()};
-      case 'task_action':{const t=this.find(p.task_id);if(t.kind==='local_import'&&['pause','resume','cancel'].includes(p.action)){this.store.update(t,{status:p.action==='resume'?'queued':p.action==='pause'?'paused':'cancelled',next_attempt:0});return t;}if(p.action==='mark_reviewed')return this.store.update(t,{reviewed_by_user_at:new Date().toISOString()});if(!['pause','resume','cancel'].includes(p.action))throw Error('Unsupported task action.');if(!t.remote_job_id){if(p.action==='cancel')return this.store.update(t,{status:'cancelled'});throw Error('Task has not reached MSI.');}const r=await this.remote.request(p.action+'_job',{job_id:t.remote_job_id});this.store.update(t,{status:r.status||r.job?.status||t.status});await this.sync();return r;}
+      case 'task_action':return this.taskAction(p);
       case 'results':return this.results(this.find(p.task_id));
       case 'preview':return this.preview(p);
       case 'extract':return this.queue('extract',p);

@@ -102,6 +102,23 @@ test('all-sources visual search reaches the real worker without an empty root fi
  }finally{await f.close();}
 });
 
+test('an accepted extract with a lost acknowledgement cancels through the real worker by request ID',{skip:!available},async()=>{
+ const f=await fixture();try{
+  const request=f.remote.request.bind(f.remote);let submissions=0;
+  f.remote.request=async(method,params)=>{
+   const result=await request(method,params);
+   if(method==='submit_job'){submissions++;throw Error('Dropped acknowledgement after worker commit');}
+   return result;
+  };
+  const task=await f.app.handle('extract',{asset_id:'asset-synthetic',start_seconds:0,end_seconds:5});
+  await f.app.sync();assert.equal(task.remote_job_id,undefined);
+  await f.app.handle('task_action',{task_id:task.task_id,action:'cancel'});await f.app.sync();
+  const job=await request('get_job',{job_id:task.remote_job_id});
+  assert.equal(job.request_id,task.request_id);assert.equal(job.status,'cancelled');
+  assert.equal(task.cancel_pending,false);assert.equal(submissions,1);assert.equal(task.delivery_status,undefined);
+ }finally{await f.close();}
+});
+
 test('worker progress objects become usable UI progress observations',{skip:!available},async()=>{
  const f=await fixture();try{
   const t=await f.app.handle('submit',{kind:'index',params:{source_id:f.registered.root_id}});await f.app.sync();
