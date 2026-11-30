@@ -207,7 +207,7 @@ class Engine:
         model_path = self.config.get("model_path", "")
         fresh = bool(heartbeat and time.time() - heartbeat.get("observed_at", 0) < 20)
         return {"format": "buddy-media-capabilities-v1", "host": socket.gethostname(), "version": __version__,
-                "inbox_protocol": 1, "archive_configured": bool(self.config.get("archive_root")), "worker_online": fresh, "heartbeat": heartbeat,
+                "inbox_protocol": 1, "inbox_preview_to_eof": True, "archive_configured": bool(self.config.get("archive_root")), "worker_online": fresh, "heartbeat": heartbeat,
                 "cancel_by_request": True,
                 "tools": {k: bool(p and Path(p).is_file()) for k, p in tools.items()},
                 "model_configured": bool(model_path and Path(model_path).is_dir()),
@@ -342,7 +342,7 @@ class Engine:
                 raise BuddyError("invalid_request", "Unexpected archive job fields.")
             return
         fields = {"download": {"urls"}, "index": {"root_ids", "sample_seconds", "asset_ids", "start_seconds", "end_seconds"},
-                  "search": {"query", "root_ids", "limit"}, "preview": {"asset_id", "start_seconds", "end_seconds"},
+                  "search": {"query", "root_ids", "limit"}, "preview": {"asset_id", "start_seconds", "end_seconds", "clamp_to_eof"},
                   "extract": {"asset_id", "start_seconds", "end_seconds"}, "organize": {"asset_ids", "group_by", "tag"}}
         if set(args) - fields[kind]:
             raise BuddyError("invalid_request", "Unknown or unsupported job parameter.")
@@ -375,6 +375,8 @@ class Engine:
         if kind == "search":
             if not isinstance(args.get("query"), str) or not 1 <= len(args["query"].strip()) <= 1000:
                 raise BuddyError("invalid_request", "Enter a visual search phrase.")
+        if kind == "preview" and type(args.get("clamp_to_eof", False)) is not bool:
+            raise BuddyError("invalid_request", "Preview EOF selection must be a boolean.")
         if kind in ("extract", "preview"):
             identifier(args.get("asset_id"), "asset")
             start, end = args.get("start_seconds", 0), args.get("end_seconds")

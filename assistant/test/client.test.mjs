@@ -11,6 +11,26 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {createHash} from 'node:crypto';
 
+test('inbox preview keeps its original worker format across a lost acknowledgement and capability change',async()=>{
+ for(const supported of [true,false]){
+  const f=fixture();
+  try{
+   const app=f.app;
+   app.connected=false;
+   app.inbox.receipt=()=>({asset_id:'asset-fixture'});
+   const t=await app.handle('inbox_preview',{request_id:'fixture'});
+   app.capabilities={inbox_preview_to_eof:supported};app.connected=true;
+   f.dropAck();await app.sync();
+   assert.equal(t.submission_pending,true);
+   app.capabilities={inbox_preview_to_eof:!supported};await app.sync();
+   const sent=f.calls.filter(c=>c.method==='submit_job').map(c=>c.p);
+   assert.equal(sent.length,2);assert.deepEqual(sent[1],sent[0]);
+   assert.equal(Object.hasOwn(sent[0].params,'clamp_to_eof'),supported);
+   assert.equal(t.remote_job_id,t.request_id);
+  }finally{f.app.close();fs.rmSync(f.root,{recursive:true,force:true});}
+ }
+});
+
 function fixture(){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'buddy-client-'));const calls=[];let offline=false,dropAck=false;const jobs=new Map();
  const remote={close(){},async request(method,p={}){calls.push({method,p:structuredClone(p)});if(offline)throw Error('MSI offline');

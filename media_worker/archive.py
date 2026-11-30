@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+from contextlib import nullcontext
 from pathlib import Path
 import re
 import shutil
@@ -214,13 +215,15 @@ def execute(engine, job):
         ordinary(target_dir, directory=True, must_exist=False)
         temp = folder / "assembled"
         ordinary(temp, directory=True, must_exist=False)
-        temp.mkdir(exist_ok=True)
+        reuse = target_dir.exists()
+        if not reuse:
+            temp.mkdir(exist_ok=True)
         payload = temp / ("video" + Path(m["name"]).suffix.lower())
         ordinary(payload, directory=False, must_exist=False)
         need(not payload.exists() or payload.stat().st_nlink == 1, "Hardlinked assembly.")
         h = hashlib.sha256()
         total = 0
-        with payload.open("wb") as out:
+        with (nullcontext(None) if reuse else payload.open("wb")) as out:
             for i in range(math.ceil(m["bytes"] / CHUNK)):
                 check()
                 v = validate_chunk(s, read(folder / ("chunk-%06d.json" % i)))
@@ -235,26 +238,37 @@ def execute(engine, job):
                         b = incoming.read(4 * 1024**2)
                         if not b:
                             break
-                        out.write(b); h.update(b); ch.update(b); size += len(b); total += len(b)
+                        if out is not None:
+                            out.write(b)
+                        h.update(b); ch.update(b); size += len(b); total += len(b)
                 if (ch.hexdigest(), size) != (v["sha256"], v["bytes"]):
                     (folder / ("chunk-%06d.json" % i)).unlink()
                     raise BuddyError("chunk_changed", "Chunk changed after verification; resume to retransmit it.")
-            out.flush(); os.fsync(out.fileno())
+            if out is not None:
+                out.flush(); os.fsync(out.fileno())
         need((h.hexdigest(), total) == (m["sha256"], m["bytes"]), "Assembled video differs from original.")
         # Verify persisted bytes before publishing, including an existing deduplicated copy.
-        need(digest(payload, check)[:2] == (m["sha256"], m["bytes"]), "Assembly readback failed.")
-        if target_dir.exists():
+        if reuse:
             obj = read(target_dir / "object.json")
             need(isinstance(obj, dict) and set(obj) == {"sha256", "bytes", "filename"} and obj["sha256"] == m["sha256"] and obj["bytes"] == m["bytes"] and isinstance(obj["filename"], str), "Invalid stored object metadata.")
             target = inside(target_dir / obj["filename"], target_dir, directory=False)
             need(target.stat().st_nlink == 1 and digest(target, check)[:2] == (m["sha256"], m["bytes"]), "Existing archived content failed verification.")
         else:
+            need(digest(payload, check)[:2] == (m["sha256"], m["bytes"]), "Assembly readback failed.")
             atomic_json(temp / "object.json", {"sha256": m["sha256"], "bytes": total, "filename": payload.name})
             os.rename(temp, target_dir)
             target = target_dir / payload.name
         receipt = {"format": "buddy-archive-commit-v1", "request_id": s["request_id"], "manifest": m, "asset_id": "asset-" + m["sha256"], "sha256": m["sha256"], "bytes": total,
                    "absolute_path": str(target), "verified_at": time.time(), "kind": "archived_video"}
         atomic_json(receipt_path, receipt)
+    # A previous attempt may have staged a duplicate before the receipt became durable.
+    staged = ordinary(folder / "assembled" / ("video" + Path(m["name"]).suffix.lower()), directory=False, must_exist=False)
+    if staged.exists():
+        expected = (m["sha256"], m["bytes"])
+        target = ordinary(receipt["absolute_path"], directory=False)
+        need(target.stat().st_nlink == 1 and digest(target, check)[:2] == expected, "Archived payload differs; retaining staged copy.")
+        need(staged.stat().st_nlink == 1 and digest(staged, check)[:2] == expected, "Staged payload differs; preserving it for review.")
+        staged.unlink()
     media = base / "Media"
     config = dict(engine.config)
     # Archive is its own explicitly configured source parent, never worker state.

@@ -30,20 +30,43 @@ export class Inbox {
  listen(w){this.watchers.get(w.id)?.close();this.watchers.delete(w.id);if(w.paused)return;try{const watcher=fs.watch(w.path,{recursive:w.recursive},()=>{this.lastScan=0;});watcher.on('error',()=>{this.lastScan=0;});this.watchers.set(w.id,watcher);}catch(e){w.error=e.message;}}
  addWatch(folder,recursive=false){folder=path.resolve(folder);if(this.store.data.watches.some(w=>w.path.toLowerCase()===folder.toLowerCase()))throw Error('Folder is already watched.');const baseline=Object.fromEntries(enumerate(folder,recursive).map(s=>[s.path,fingerprint(s)]));const w={id:randomUUID(),path:folder,recursive:!!recursive,paused:false,baseline};this.store.data.watches.push(w);this.store.save();this.listen(w);return w;}
  watchAction(id,action){const w=this.store.data.watches.find(w=>w.id===id);if(!w)throw Error('Unknown watch.');if(action==='remove'){this.watchers.get(id)?.close();this.watchers.delete(id);this.store.data.watches=this.store.data.watches.filter(x=>x!==w);}else if(['pause','resume'].includes(action)){w.paused=action==='pause';this.listen(w);}else throw Error('Unknown watch action.');this.store.save();}
- queue(file,project=null){const source=identity(file);const key=fingerprint(source);let t=this.store.data.tasks.find(t=>t.kind==='local_import'&&t.source_key===key);if(t)return t;t=this.store.add('local_import',{},null);this.store.update(t,{scope:'library',source,source_key:key,name:path.basename(file),project_ids:[],pending_project_ids:project?[project]:[],storage_status:'waiting',indexing_status:'not_queued',observations:0,stable_since:this.now(),message:'Waiting for completed video'});return t;}
+ queue(file,project=null){
+  const source=identity(file),key=fingerprint(source);
+  let t=this.store.data.tasks.find(t=>t.kind==='local_import'&&t.source_key===key);
+  if(t){
+   if(project&&t.status!=='cancelled'&&!(t.project_ids||[]).includes(project)&&!(t.pending_project_ids||[]).includes(project)){
+    this.store.update(t,{pending_project_ids:[...(t.pending_project_ids||[]),project]});
+   }
+   return t;
+  }
+  t=this.store.add('local_import',{},null);this.store.update(t,{scope:'library',source,source_key:key,name:path.basename(file),project_ids:[],pending_project_ids:project?[project]:[],storage_status:'waiting',indexing_status:'not_queued',observations:0,stable_since:this.now(),message:'Waiting for completed video'});return t;
+ }
  scan(){for(const w of this.store.data.watches){if(w.paused)continue;try{for(const s of enumerate(w.path,w.recursive)){const key=fingerprint(s);if(w.baseline[s.path]!==key){this.queue(s.path);w.baseline[s.path]=key;}}w.error=null;}catch(e){w.error=e.message;}}this.store.save();this.lastScan=this.now();}
  async tick(){if(this.closed||this.busy)return;this.busy=true;try{
   if(this.now()-this.lastScan>=60000)this.scan();
   if(!this.app.connected&&this.store.data.inbox_auto_connect&&this.now()>=(this.nextConnect||0)){try{this.app.capabilities=await this.app.remote.request('get_capabilities');this.ready=true;this.app.status.msi='Connected';await this.refresh();}catch(e){this.ready=false;this.app.status.msi=e.message;}this.nextConnect=this.now()+30000;}
   for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import'&&!['cancelled','paused'].includes(t.status)&&t.storage_status!=='stored')){
    if(this.closed)break;if(t.next_attempt>this.now())continue;
-   try{const s=identity(t.source.path);if(fingerprint(s)!==t.source_key){this.store.update(t,{status:'cancelled',message:'Source changed; a new revision has been queued.'});this.queue(s.path);continue;}
+   try{const s=identity(t.source.path);if(fingerprint(s)!==t.source_key){
+     const next=this.queue(s.path);
+     if(next.status!=='cancelled'){
+      const pending=[...new Set([...(next.pending_project_ids||[]),...(t.pending_project_ids||[])])];
+      this.store.update(next,{pending_project_ids:pending.filter(id=>!(next.project_ids||[]).includes(id))});
+     }
+     // Save the replacement's destinations before retiring the old revision so a restart can retry.
+     this.store.update(t,{status:'cancelled',pending_project_ids:[],message:'Source changed; a new revision has been queued.'});
+     continue;
+    }
     t.observations=(t.observations||0)+1;if(t.observations<3||this.now()-t.stable_since<30000){this.store.save();continue;}
     if(!this.app.connected&&!this.ready)continue;if(this.app.capabilities?.inbox_protocol!==1||!this.app.capabilities?.archive_configured){this.store.update(t,{message:'MSI inbox upgrade/configuration required.'});continue;}
     await this.transfer(t);t.attempts=0;t.next_attempt=0;
    }catch(e){if(this.closed)break;this.store.update(t,{status:['paused','cancelled'].includes(t.status)?t.status:'queued',message:e.message,next_attempt:this.now()+Math.min(300000,5000*2**Math.min(6,t.attempts||0)),attempts:(t.attempts||0)+1});}
   }
+  if((this.app.connected||this.ready)&&this.app.capabilities?.inbox_protocol===1&&this.app.capabilities?.archive_configured){
+   for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import'&&t.storage_status==='stored'&&!['paused','cancelled'].includes(t.status)&&t.pending_project_ids?.length)){if(this.closed)break;await this.assignPending(t);}
+  }
  }finally{this.busy=false;}}
+
  async waitJob(job,t){const id=job.job_id;for(;;){if(this.closed||['paused','cancelled'].includes(t.status))throw Error('Transfer checkpointed.');const j=await this.app.remote.request('get_job',{job_id:id});if(j.status==='completed')return this.app.remote.request('get_results',{job_id:id});if(['failed','needs_review','cancelled','paused'].includes(j.status))throw Error(j.error?.message||'MSI verification needs review; resume the transfer to retry.');await new Promise(r=>setTimeout(r,750));}}
  async transfer(t){
   const folder=path.join(this.app.root,'upload-chunks');fs.mkdirSync(folder,{recursive:true});ordinary(folder,{directory:true});const chunk=contained(folder,path.join(folder,t.request_id+'.part'));if(fs.existsSync(chunk)){ordinary(chunk);if(fs.statSync(chunk).nlink!==1)throw Error('Unsafe local chunk.');fs.unlinkSync(chunk);}
@@ -59,16 +82,18 @@ export class Inbox {
     }
     this.store.update(t,{storage_status:'verifying',message:'Verifying MSI copy'});const job=await this.finalizeJob(t.request_id);this.store.update(t,{commit_job_id:job.job_id});const result=await this.waitJob(job,t);receipt=result.manifest.archive_receipt;
    }
-   this.store.update(t,{storage_status:'stored',status:'completed',archive_receipt:receipt,index_job_id:receipt.index_job_id,indexing_status:'queued',progress:1,message:'Stored on MSI; indexing queued'});
+   this.store.update(t,{storage_status:'stored',status:['paused','cancelled'].includes(t.status)?t.status:'completed',archive_receipt:receipt,index_job_id:receipt.index_job_id,indexing_status:'queued',progress:1,message:'Stored on MSI; indexing queued'});
    await this.assignPending(t);
   }finally{reader.close();this.activeReader=null;if(fs.existsSync(chunk)){ordinary(chunk);if(fs.statSync(chunk).nlink===1)fs.unlinkSync(chunk);}}
  }
- async assignPending(t){for(const project of [...(t.pending_project_ids||[])]){try{if(this.app.currentProject)await this.app.currentProject(project);else this.app.knownProject(project);await this.app.remote.request('assign_inbox',{asset_id:t.archive_receipt.asset_id,project_id:project});t.pending_project_ids=t.pending_project_ids.filter(p=>p!==project);t.project_ids=[...new Set([...(t.project_ids||[]),project])];t.association_error=null;this.store.save();}catch(e){this.store.update(t,{association_error:'Project association pending: '+e.message});break;}}}
+ async assignPending(t){for(const project of [...(t.pending_project_ids||[])]){if(this.closed||['paused','cancelled'].includes(t.status))return;try{if(this.app.currentProject)await this.app.currentProject(project);else this.app.knownProject(project);if(this.closed||['paused','cancelled'].includes(t.status))return;await this.app.remote.request('assign_inbox',{asset_id:t.archive_receipt.asset_id,project_id:project});t.pending_project_ids=t.pending_project_ids.filter(p=>p!==project);t.project_ids=[...new Set([...(t.project_ids||[]),project])];for(const r of this.store.data.inbox)if(r.asset_id===t.archive_receipt.asset_id)r.project_ids=[...new Set([...(r.project_ids||[]),project])];t.association_error=null;this.store.save();}catch(e){this.store.update(t,{association_error:'Project association pending: '+e.message});break;}}}
  deliverySummary(id){return this.store.data.tasks.filter(t=>t.kind==='inbox_delivery'&&t.params.inbox_request===id).map(t=>t.project_id+': '+(t.delivery_status||'pending')).join(', ')||'Not delivered';}
  async refresh(){if(this.app.capabilities?.inbox_protocol!==1||!this.app.capabilities?.archive_configured)return;const items=[];let offset=0;do{const r=await this.app.remote.request('list_inbox',{offset});items.push(...r.items);offset=r.next_offset;}while(offset!==null);
-  for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import'&&t.storage_status==='stored'&&t.pending_project_ids?.length))await this.assignPending(t);
-  this.store.data.inbox=items;for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import')){const r=items.find(r=>r.request_id===t.request_id);if(r)this.store.update(t,{storage_status:'stored',archive_receipt:r,index_job_id:r.index_job_id,project_ids:r.project_ids});}
-  for(const r of items){r.delivery_summary=this.deliverySummary(r.request_id);if(r.index_job_id){try{const j=await this.app.remote.request('get_job',{job_id:r.index_job_id});r.indexing_status=j.status==='completed'?'searchable':j.status;r.indexing_error=j.error?.message||null;}catch(e){r.indexing_status='needs_review';r.indexing_error=e.message;}}else r.indexing_status='needs_review';const t=this.store.data.tasks.find(t=>t.request_id===r.request_id&&t.kind==='local_import');if(t)this.store.update(t,{status:'completed',delivery_summary:r.delivery_summary,indexing_status:r.indexing_status,indexing_error:r.indexing_error});}
+  this.store.data.inbox=items;for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import')){const r=items.find(r=>r.request_id===t.request_id);if(r){const projects=[...new Set([...(t.project_ids||[]),...(r.project_ids||[])])];r.project_ids=projects;this.store.update(t,{storage_status:'stored',archive_receipt:r,index_job_id:r.index_job_id,project_ids:projects});}}
+  // Reconcile after observing newly committed receipts, so a recovered upload
+  // and an already stored resend both retain their requested project links.
+  for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import'&&t.storage_status==='stored'&&!['paused','cancelled'].includes(t.status)&&t.pending_project_ids?.length))await this.assignPending(t);
+  for(const r of items){r.delivery_summary=this.deliverySummary(r.request_id);if(r.index_job_id){try{const j=await this.app.remote.request('get_job',{job_id:r.index_job_id});r.indexing_status=j.status==='completed'?'searchable':j.status;r.indexing_error=j.error?.message||null;}catch(e){r.indexing_status='needs_review';r.indexing_error=e.message;}}else r.indexing_status='needs_review';const t=this.store.data.tasks.find(t=>t.request_id===r.request_id&&t.kind==='local_import');if(t)this.store.update(t,{status:['paused','cancelled'].includes(t.status)?t.status:'completed',delivery_summary:r.delivery_summary,indexing_status:r.indexing_status,indexing_error:r.indexing_error});}
   this.store.save();
  }
  async assign(request,project){const r=this.receipt(request);if(this.app.currentProject)await this.app.currentProject(project);else this.app.knownProject(project);await this.app.remote.request('assign_inbox',{asset_id:r.asset_id,project_id:project});await this.refresh();}

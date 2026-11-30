@@ -25,11 +25,12 @@ function indexOutcome(task,status=task.status){
 }
 export function validateJob(kind,p){
   if(!KINDS.has(kind)||!p||typeof p!=='object'||Array.isArray(p))throw Error('Unsupported task.');
-  const allowed={download:['urls'],index:['root_ids','source_id','sample_seconds','start_seconds','end_seconds'],search:['query','root_ids','source_ids','limit'],preview:['asset_id','start_seconds','end_seconds'],extract:['asset_id','start_seconds','end_seconds'],organize:['asset_ids','group_by','tag']}[kind];
+  const allowed={download:['urls'],index:['root_ids','source_id','sample_seconds','start_seconds','end_seconds'],search:['query','root_ids','source_ids','limit'],preview:['asset_id','start_seconds','end_seconds','clamp_to_eof'],extract:['asset_id','start_seconds','end_seconds'],organize:['asset_ids','group_by','tag']}[kind];
   if(Object.keys(p).some(k=>!allowed.includes(k)))throw Error('Unexpected task parameter.');
   if(kind==='download'){if(!Array.isArray(p.urls)||p.urls.length<1||p.urls.length>50)throw Error('Supply 1–50 video links.');p.urls=p.urls.map(s=>{const u=new URL(requireText(s,'URL',4096));if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw Error('Use ordinary HTTP video links.');return u.href;});}
   if(kind==='index'){if(p.source_id)p.root_ids=[p.source_id];delete p.source_id;if(!Array.isArray(p.root_ids)||!p.root_ids.length)throw Error('Choose at least one MSI footage source.');}
   if(kind==='search'){p.query=requireText(p.query,'search query',1000);if(p.source_ids?.length)p.root_ids=p.source_ids;delete p.source_ids;if(Array.isArray(p.root_ids)&&!p.root_ids.length)delete p.root_ids;}
+  if(kind==='preview'&&'clamp_to_eof' in p&&typeof p.clamp_to_eof!=='boolean')throw Error('Preview EOF selection must be a boolean.');
   if(kind==='preview'||kind==='extract'){p.asset_id=requireText(p.asset_id,'asset ID',100);for(const k of ['start_seconds','end_seconds'])if(typeof p[k]!=='number'||!Number.isFinite(p[k]))throw Error('Choose valid clip times.');if(p.start_seconds<0||p.end_seconds<=p.start_seconds||p.end_seconds-p.start_seconds>(kind==='preview'?60:3600))throw Error('Previews are at most 60 seconds; extracted clips are at most one hour.');}
   if(kind==='organize'){if(!Array.isArray(p.asset_ids)||!p.asset_ids.length)throw Error('Choose footage to organize.');if(!['date','source','tag'].includes(p.group_by))throw Error('Choose date, source or tag grouping.');}
   return p;
@@ -74,7 +75,14 @@ export class Assistant {
         }
         if(t.status==='queued'&&!t.remote_job_id){
           try{
-            if(!t.submission_pending)this.store.update(t,{submission_pending:true});
+            if(!t.submission_pending){
+              // Choose the wire format once, before the first attempt, to preserve the retry fingerprint.
+              let params=t.params;
+              if(t.kind==='preview'&&'clamp_to_eof' in params&&!this.capabilities?.inbox_preview_to_eof){
+                params={...params};delete params.clamp_to_eof;
+              }
+              this.store.update(t,{submission_pending:true,params});
+            }
             const job=await this.remote.request('submit_job',{request_id:t.request_id,kind:t.kind,project_id:t.project_id,params:t.params,...(t.scope==='library'?{scope:'library'}:{})});
             const identity=job.job_id||job.job?.job_id;if(!identity)throw Error('MSI omitted job identity.');
             if(t.cancel_requested){
@@ -273,7 +281,7 @@ export class Assistant {
       case 'inbox_assign':await this.inbox.assign(p.request_id,p.project_id);return this.snapshot();
       case 'inbox_deliver':return this.inbox.deliver(p.request_id,p.project_id);
       case 'inbox_retry_index':await this.inbox.retry(p.request_id);return this.snapshot();
-      case 'inbox_preview':{const r=this.inbox.receipt(p.request_id);const preview=await this.queueLibrary('preview',{asset_id:r.asset_id,start_seconds:0,end_seconds:10});return preview;}
+      case 'inbox_preview':{const r=this.inbox.receipt(p.request_id);const preview=await this.queueLibrary('preview',{asset_id:r.asset_id,start_seconds:0,end_seconds:10,clamp_to_eof:true});return preview;}
       case 'inbox_search':return this.queueLibrary('search',{query:requireText(p.query,'search query')});
       case 'bootstrap':return this.snapshot();
       case 'reconnect':return this.reconnect();
