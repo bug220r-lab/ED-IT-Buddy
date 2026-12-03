@@ -268,7 +268,9 @@ class Engine:
         return dict(row)
 
     def media_files(self, root_id):
-        root = Path(self.root(root_id)["path"])
+        yield from self._media_files_under(Path(self.root(root_id)["path"]))
+
+    def _media_files_under(self, root):
         pending = [root]
         while pending:
             folder = pending.pop()
@@ -288,12 +290,13 @@ class Engine:
     def inventory(self, params):
         root_id = params.get("root_id")
         limit = max(1, min(int(params.get("limit", 200)), 2000))
+        root = Path(self.root(root_id)["path"])
         files = []
-        for p in self.media_files(root_id):
+        for p in self._media_files_under(root):
             if len(files) >= limit:
                 return {"files": files, "truncated": True}
             s = p.stat()
-            files.append({"root_id": root_id, "relative_path": str(p.relative_to(self.root(root_id)["path"])), "bytes": s.st_size, "modified_at": s.st_mtime})
+            files.append({"root_id": root_id, "relative_path": str(p.relative_to(root)), "bytes": s.st_size, "modified_at": s.st_mtime})
         return {"files": files, "truncated": False}
 
     def submit(self, params):

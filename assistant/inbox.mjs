@@ -88,12 +88,45 @@ export class Inbox {
  }
  async assignPending(t){for(const project of [...(t.pending_project_ids||[])]){if(this.closed||['paused','cancelled'].includes(t.status))return;try{if(this.app.currentProject)await this.app.currentProject(project);else this.app.knownProject(project);if(this.closed||['paused','cancelled'].includes(t.status))return;await this.app.remote.request('assign_inbox',{asset_id:t.archive_receipt.asset_id,project_id:project});t.pending_project_ids=t.pending_project_ids.filter(p=>p!==project);t.project_ids=[...new Set([...(t.project_ids||[]),project])];for(const r of this.store.data.inbox)if(r.asset_id===t.archive_receipt.asset_id)r.project_ids=[...new Set([...(r.project_ids||[]),project])];t.association_error=null;this.store.save();}catch(e){this.store.update(t,{association_error:'Project association pending: '+e.message});break;}}}
  deliverySummary(id){return this.store.data.tasks.filter(t=>t.kind==='inbox_delivery'&&t.params.inbox_request===id).map(t=>t.project_id+': '+(t.delivery_status||'pending')).join(', ')||'Not delivered';}
- async refresh(){if(this.app.capabilities?.inbox_protocol!==1||!this.app.capabilities?.archive_configured)return;const items=[];let offset=0;do{const r=await this.app.remote.request('list_inbox',{offset});items.push(...r.items);offset=r.next_offset;}while(offset!==null);
-  this.store.data.inbox=items;for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import')){const r=items.find(r=>r.request_id===t.request_id);if(r){const projects=[...new Set([...(t.project_ids||[]),...(r.project_ids||[])])];r.project_ids=projects;this.store.update(t,{storage_status:'stored',archive_receipt:r,index_job_id:r.index_job_id,project_ids:projects});}}
+ async refresh(){
+  if(this.app.capabilities?.inbox_protocol!==1||!this.app.capabilities?.archive_configured)return;
+  const items=[];
+  let offset=0;
+  do{
+   const page=await this.app.remote.request('list_inbox',{offset});
+   if(this.closed)return;
+   const next=page?.next_offset;
+   if(!Array.isArray(page?.items)||(next!==null&&(!Number.isSafeInteger(next)||next<=offset||!page.items.length))){
+    throw Error('Invalid MSI inbox pagination.');
+   }
+   items.push(...page.items);
+   offset=next;
+  }while(offset!==null);
+  this.store.data.inbox=items;
+  const importsByRequest=new Map(this.store.data.tasks.filter(t=>t.kind==='local_import').map(t=>[t.request_id,t]));
+  for(const r of items){
+   const t=importsByRequest.get(r.request_id);
+   if(!t)continue;
+   const projects=[...new Set([...(t.project_ids||[]),...(r.project_ids||[])])];
+   r.project_ids=projects;
+   this.store.update(t,{storage_status:'stored',archive_receipt:r,index_job_id:r.index_job_id,project_ids:projects});
+  }
   // Reconcile after observing newly committed receipts, so a recovered upload
   // and an already stored resend both retain their requested project links.
   for(const t of this.store.data.tasks.filter(t=>t.kind==='local_import'&&t.storage_status==='stored'&&!['paused','cancelled'].includes(t.status)&&t.pending_project_ids?.length))await this.assignPending(t);
-  for(const r of items){r.delivery_summary=this.deliverySummary(r.request_id);if(r.index_job_id){try{const j=await this.app.remote.request('get_job',{job_id:r.index_job_id});r.indexing_status=j.status==='completed'?'searchable':j.status;r.indexing_error=j.error?.message||null;}catch(e){r.indexing_status='needs_review';r.indexing_error=e.message;}}else r.indexing_status='needs_review';const t=this.store.data.tasks.find(t=>t.request_id===r.request_id&&t.kind==='local_import');if(t)this.store.update(t,{status:['paused','cancelled'].includes(t.status)?t.status:'completed',delivery_summary:r.delivery_summary,indexing_status:r.indexing_status,indexing_error:r.indexing_error});}
+  for(const r of items){
+   if(this.closed)return;
+   r.delivery_summary=this.deliverySummary(r.request_id);
+   if(r.index_job_id){try{const j=await this.app.remote.request('get_job',{job_id:r.index_job_id});r.indexing_status=j.status==='completed'?'searchable':j.status;r.indexing_error=j.error?.message||null;}catch(e){r.indexing_status='needs_review';r.indexing_error=e.message;}}
+   else r.indexing_status='needs_review';
+   if(this.closed)return;
+   const t=importsByRequest.get(r.request_id);
+   if(t){
+    const held=['paused','cancelled'].includes(t.status);
+    this.store.update(t,{status:held?t.status:'completed',progress:1,message:held?t.message:'Stored on MSI',
+     delivery_summary:r.delivery_summary,indexing_status:r.indexing_status,indexing_error:r.indexing_error});
+   }
+  }
   this.store.save();
  }
  async assign(request,project){const r=this.receipt(request);if(this.app.currentProject)await this.app.currentProject(project);else this.app.knownProject(project);await this.app.remote.request('assign_inbox',{asset_id:r.asset_id,project_id:project});await this.refresh();}

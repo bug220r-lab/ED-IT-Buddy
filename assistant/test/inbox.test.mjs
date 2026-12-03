@@ -5,12 +5,50 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {Inbox,SourceReader} from '../inbox.mjs';
+
 import {TaskStore} from '../state.mjs';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 function fixture(){const root=fs.mkdtempSync(path.join(os.tmpdir(),'bi-'));const store=new TaskStore(path.join(root,'state'));let now=Date.now();const app={root:store.root,store,connected:false,knownProject(id){if(id!=='project-1')throw Error('Unknown project');}};const inbox=new Inbox(app,{now:()=>now});return {root,app,store,inbox,advance(n=15000){now+=n;},close(){inbox.close();store.close();fs.rmSync(root,{recursive:true,force:true});}};}
+test('refresh reconciles recovered upload progress and the displayed message',async()=>{
+ const f=fixture();
+ try{
+  const file=path.join(f.root,'recovered.mp4');
+  fs.writeFileSync(file,'video');
+  const task=f.inbox.queue(file);
+  f.app.capabilities={inbox_protocol:1,archive_configured:true};
+  f.app.remote={async request(method){
+   assert.equal(method,'list_inbox');
+   return {items:[{request_id:task.request_id,asset_id:'archived-asset'}],next_offset:null};
+  }};
+  await f.inbox.refresh();
+  assert.equal(task.status,'completed');
+  assert.equal(task.storage_status,'stored');
+  assert.equal(task.progress,1);
+  assert.equal(task.message,'Stored on MSI');
+ }finally{f.close();}
+});
+
+test('refresh rejects broken pagination before replacing saved inbox items',async()=>{
+ const f=fixture();
+ try{
+  const saved=[{request_id:'known-receipt'}];
+  f.store.data.inbox=saved;
+  f.app.capabilities={inbox_protocol:1,archive_configured:true};
+  for(const next_offset of [undefined,0,-1,'100']){
+   let calls=0;
+   f.app.remote={async request(){
+    assert.equal(++calls,1,'Invalid pagination issued another request');
+    return {items:[{request_id:'partial'}],next_offset};
+   }};
+   await assert.rejects(f.inbox.refresh(),/inbox pagination/i);
+   assert.equal(f.store.data.inbox,saved);
+  }
+ }finally{f.close();}
+});
+
 test('a closing broker cannot overwrite a newer ledger owner after an asynchronous transfer returns',()=>{const f=fixture();try{f.inbox.close();f.store.save();f.store.close();const next=new TaskStore(f.store.root);try{next.data.owner_test='new owner';next.save();assert.throws(()=>f.store.save(),/closed/);assert.equal(JSON.parse(fs.readFileSync(next.file)).owner_test,'new owner');}finally{next.close();}}finally{f.close();}});
 test('watch baselines skip existing files, reconcile offline additions and changes, and retain removed-watch tasks',()=>{const f=fixture();try{const folder=path.join(f.root,'videos');fs.mkdirSync(folder);const old=path.join(folder,'old.mp4');fs.writeFileSync(old,'old');const w=f.inbox.addWatch(folder);f.inbox.scan();assert.equal(f.store.data.tasks.length,0);fs.writeFileSync(old,'new bytes');fs.writeFileSync(path.join(folder,'new \u2603.mov'),'new');fs.writeFileSync(path.join(folder,'partial.mp4.part'),'partial');f.inbox.scan();f.inbox.scan();assert.equal(f.store.data.tasks.length,2);assert.equal(f.store.data.tasks[0].project_id,null);f.inbox.watchAction(w.id,'remove');assert.equal(f.store.data.tasks.length,2);}finally{f.close();}});
 test('watches are nonrecursive by default and pause preserves changes for resume',()=>{const f=fixture();try{const folder=path.join(f.root,'videos');fs.mkdirSync(folder);const w=f.inbox.addWatch(folder);fs.mkdirSync(path.join(folder,'nested'));fs.writeFileSync(path.join(folder,'nested','skip.mp4'),'bytes');f.inbox.scan();assert.equal(f.store.data.tasks.length,0);f.inbox.watchAction(w.id,'pause');fs.writeFileSync(path.join(folder,'later.mp4'),'bytes');f.inbox.scan();assert.equal(f.store.data.tasks.length,0);f.inbox.watchAction(w.id,'resume');f.inbox.scan();assert.equal(f.store.data.tasks.length,1);}finally{f.close();}});
